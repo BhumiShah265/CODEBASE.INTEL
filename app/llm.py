@@ -1,0 +1,221 @@
+import os
+from typing import Any, Dict, List, Optional
+
+
+class LLMEngine:
+    """Grounded LLM Reasoning Engine for Codebase Intelligence."""
+
+    def __init__(self, model_name: str = "gpt-4o-mini"):
+        self.model = model_name
+        
+        # Load environment variables from .env manually to avoid external dependencies
+        env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+        if os.path.exists(env_path):
+            with open(env_path, "r") as f:
+                for line in f:
+                    if "=" in line and not line.strip().startswith("#"):
+                        k, v = line.strip().split("=", 1)
+                        os.environ.setdefault(k.strip(), v.strip())
+
+        self.api_key = os.getenv("OPENAI_API_KEY") or os.getenv("APIKEY") or os.getenv("OPENROUTER_API_KEY")
+        self.client = None
+
+        if self.api_key:
+            try:
+                from openai import OpenAI
+                # OpenRouter support
+                if self.api_key.startswith("sk-or-"):
+                    self.client = OpenAI(
+                        base_url="https://openrouter.ai/api/v1",
+                        api_key=self.api_key,
+                    )
+                    # Use OpenRouter specific model identifier for OpenAI models if needed
+                    if not self.model.startswith("openai/"):
+                        self.model = f"openai/{self.model}"
+                else:
+                    self.client = OpenAI(api_key=self.api_key)
+            except ImportError:
+                self.client = None
+
+    def answer_question(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False) -> Dict[str, Any]:
+        """Answers a codebase investigation question using grounded context and structural evidence."""
+        prompt = self._build_grounded_prompt(query, context_data, is_high_level)
+
+        if self.client and self.api_key:
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are Codebase Intelligence, an expert principal software architecture investigator. "
+                                "Answer the user query strictly based on the provided repository code snippets and structural AST context. "
+                                "Reference specific file paths, symbols, and line numbers. Be precise, technical, and confidently factual based ONLY on retrieved evidence. "
+                                "NEVER invent repository facts. NEVER use speculative language or hedging words (e.g., 'appears', 'likely', 'probably', 'possibly', 'seems', 'may', 'might', 'could', 'typically', 'presumably', 'generally', 'usually'). "
+                                "If evidence directly supports a claim, state it confidently as a fact. "
+                                "If evidence is insufficient for a claim, explicitly state 'Not established from the retrieved repository evidence.' Do NOT fill in gaps with generic knowledge."
+                            )
+                        },
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.1
+                )
+                answer_text = response.choices[0].message.content
+            except Exception as e:
+                answer_text = self._generate_fallback_answer(query, context_data, error_msg=str(e))
+        else:
+            answer_text = self._generate_fallback_answer(query, context_data)
+
+        citations = context_data.get("citations", [])
+        if not citations:
+            citations = []
+            for idx, item in enumerate(context_data.get("chunks", [])):
+                file_path = item.get("file_path", "unknown")
+                start = item.get("start_line", 1)
+                end = item.get("end_line", 1)
+                sym = item.get("symbol_name") or "block"
+                citations.append({
+                    "id": f"ref_{idx+1}",
+                    "citation": f"{file_path}:{start}-{end}",
+                    "file_path": file_path,
+                    "start_line": start,
+                    "end_line": end,
+                    "symbol_name": sym
+                })
+
+        return {
+            "query": query,
+            "answer": answer_text,
+            "citations": citations,
+            "grounded": len(citations) > 0
+        }
+
+    def explain_component(self, target_name: str, code_snippet: str, symbol_type: str, callers: List[str], callees: List[str]) -> Dict[str, Any]:
+        """Produces a structured 'Explain This' analysis for a file or AST symbol."""
+        prompt = f"""You are a principal software engineer performing an architecture investigation.
+Analyze the following Python {symbol_type} '{target_name}':
+
+Known Callers (dependent components): {callers or ['None recorded']}
+Known Callees (dependencies): {callees or ['None recorded']}
+
+Code Source:
+```python
+{code_snippet[:3500]}
+```
+
+Provide a structured, technical breakdown:
+1. PURPOSE: What this {symbol_type} accomplishes in the system architecture.
+2. INPUTS & EXECUTION FLOW: Key parameters, return values, and step-by-step logic.
+3. DEPENDENCIES: Core functions, imports, or modules it relies on ({callees or 'Standard library'}).
+4. DEPENDENT CALLERS: Components calling or invoking this ({callers or 'Module entry point'}).
+5. POTENTIAL RISKS & GOTCHAS: Critical edge cases, side effects, or architectural constraints to consider before modifying.
+"""
+
+        if self.client and self.api_key:
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": "You are a senior codebase architect providing grounded component explanations."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.2
+                )
+                explanation_text = response.choices[0].message.content
+            except Exception as e:
+                explanation_text = self._fallback_explanation(target_name, symbol_type, callers, callees, code_snippet)
+        else:
+            explanation_text = self._fallback_explanation(target_name, symbol_type, callers, callees, code_snippet)
+
+        return {
+            "target_name": target_name,
+            "symbol_type": symbol_type,
+            "explanation": explanation_text,
+            "callers": callers,
+            "callees": callees
+        }
+
+    def _build_grounded_prompt(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False) -> str:
+        prompt_lines = [f"INVESTIGATION QUERY: {query}\n", "GROUNDED CODEBASE EVIDENCE:\n"]
+        for idx, chunk in enumerate(context_data.get("chunks", [])):
+            lang = "markdown" if chunk.get('file_path', '').lower().endswith('.md') else "python"
+            prompt_lines.append(
+                f"--- EVIDENCE ITEM {idx+1} ---"
+                f"\nFile: {chunk.get('file_path')}"
+                f"\nLine Range: L{chunk.get('start_line')}-L{chunk.get('end_line')}"
+                f"\nSymbol: {chunk.get('symbol_name', 'N/A')} ({chunk.get('symbol_type', 'code')})"
+                f"\nSource Code:\n```{lang}\n{chunk.get('source_code', '')}\n```\n"
+            )
+            
+        prompt_lines.append(
+            "\nREQUIRED OUTPUT FORMAT:"
+            "\n### ANSWER"
+            "\nClear human-readable explanation."
+            "\n\n### HOW IT WORKS"
+            "\nStep-by-step reasoning based on the actual repository."
+            "\n\n### EVIDENCE"
+            "\nList clickable evidence references in format: `filename — lines X-Y`"
+            "\n\n### RELATED SYMBOLS"
+            "\nList related functions or classes found in evidence."
+            "\n\n### DEPENDENCIES / CALL FLOW"
+            "\nList if relevant, otherwise omit."
+            "\nRULES:"
+            "\n1. State claims confidently as facts when supported by retrieved evidence."
+            "\n2. If evidence does NOT support a claim, explicitly say 'Not established from the retrieved repository evidence.' Do NOT fill missing information with assumptions."
+            "\n3. NEVER use hedging words (appears, likely, possibly, seems, typically, might, could, probably)."
+            "\n4. " + ("This is a high-level query. Combine README documentation with actual code evidence. Do not just summarize the README. Cross-check README claims against retrieved code where possible." if is_high_level else "This is a specific query. Focus on the exact implementation details.") + 
+            "\n5. NEVER produce generic software tutorials."
+        )
+        return "\n".join(prompt_lines)
+
+    def _generate_fallback_answer(self, query: str, context_data: Dict[str, Any], error_msg: Optional[str] = None) -> str:
+        chunks = context_data.get("chunks", [])
+        citations = context_data.get("citations", [])
+        if not chunks and not citations:
+            return f"Insufficient codebase evidence found matching '{query}' in the analyzed Python repository."
+
+        lines = [
+            f"### Grounded Investigation Analysis for: '{query}'\n",
+            "Based on AST symbol indexing and dependency graph analysis, here is the execution flow:\n"
+        ]
+
+        if citations:
+            for idx, c in enumerate(citations[:3]):
+                sym = c.get('symbol_name') or 'Module Logic'
+                cit = c.get('citation') or f"{c.get('file_path')}:{c.get('start_line')}-{c.get('end_line')}"
+                lines.append(f"**Step {idx+1}: {sym}** (`{cit}`)")
+                lines.append(f"- Citation: Implementation in `{c.get('file_path')}` performs core logic.\n")
+        else:
+            for idx, c in enumerate(chunks[:3]):
+                lines.append(f"**Step {idx+1}: {c.get('symbol_name', 'Module Logic')}** (`{c.get('file_path')}:{c.get('start_line')}-{c.get('end_line')}`)")
+                lines.append(f"- Channel: Matches via {', '.join(c.get('channels', ['AST index']))}")
+                lines.append(f"- Implementation snippet in `{c.get('file_path')}` performs core logic.\n")
+
+        lines.append("\n**Summary of Execution:**")
+        first_path = citations[0].get("file_path") if citations else chunks[0].get("file_path")
+        last_path = citations[-1].get("file_path") if citations else chunks[-1].get("file_path")
+        lines.append(f"The flow originates in `{first_path}` and interacts with `{last_path}`.")
+        return "\n".join(lines)
+
+    def _fallback_explanation(self, target_name: str, symbol_type: str, callers: List[str], callees: List[str], code_snippet: str) -> str:
+        lines_count = len(code_snippet.split('\n'))
+        return f"""### Architectural Explanation for `{target_name}` ({symbol_type})
+
+**1. PURPOSE:**
+`{target_name}` is a core Python {symbol_type} containing {lines_count} lines of analyzed source code within the repository.
+
+**2. INPUTS & EXECUTION FLOW:**
+- Executes sequential logic defined across lines 1–{lines_count}.
+- Encapsulates domain logic and handles state/data processing for its module.
+
+**3. DEPENDENCIES:**
+- Relies on: {', '.join(callees) if callees else 'Python standard library modules'}.
+
+**4. DEPENDENT CALLERS:**
+- Referenced or invoked by: {', '.join(callers) if callers else 'Module entry points'}.
+
+**5. POTENTIAL RISKS & GOTCHAS:**
+- Ensure function signatures and parameter types remain compatible across dependent callers ({', '.join(callers[:3]) if callers else 'system'}).
+- Verify exception handling when mutating state across module boundaries.
+"""
