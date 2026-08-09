@@ -22,8 +22,16 @@ class HybridRetriever:
 
         # Intent Classification
         query_lower = query_cleaned.lower()
-        is_high_level = any(w in query_lower for w in ["explain", "overview", "what does", "how does", "start", "run", "use", "architecture", "problem"])
         
+        intent_strategy = "implementation"
+        if any(w in query_lower for w in ["explain project", "overview", "what does this project do"]):
+            intent_strategy = "architecture"
+        elif any(w in query_lower for w in ["explain", "how does", "where is", "what does"]):
+            intent_strategy = "implementation"
+        if any(w in query_lower for w in ["who calls", "what happens if", "trace", "find potential bugs", "impact"]):
+            intent_strategy = "tracing"
+            
+        is_high_level = (intent_strategy == "architecture")        
         candidate_items: Dict[str, Dict[str, Any]] = {}
         rrf_scores: Dict[str, float] = {}
         channel_matches: Dict[str, Set[str]] = {}
@@ -102,24 +110,49 @@ class HybridRetriever:
             channel_matches[key].add("structural")
             rrf_scores[key] = rrf_scores.get(key, 0.0) + (1.0 / (60.0 + rank))
 
-        # --- Ranking ---
+        # --- Ranking & Strict Validation ---
         results = []
+        valid_count = 0
         sorted_keys = sorted(candidate_items.keys(), key=lambda k: rrf_scores[k], reverse=True)
 
-        for key in sorted_keys[:top_k]:
+        for key in sorted_keys:
             item = candidate_items[key]
-            channels = sorted(list(channel_matches[key]))
-            item["score"] = round(rrf_scores[key], 5)
-            item["channels"] = channels
-            item["match_reason"] = f"Matched via {', '.join(channels)} retrieval"
-            item["source_code"] = SecurityScanner.redact_secrets(item["source_code"])
-            results.append(item)
+            
+            # STRICT REQUIREMENT: Validate that the evidence exists in the active repository
+            is_valid = False
+            
+            if item["symbol_name"] == "module":
+                files = self.indexer.get_repository_files(repo_id)
+                if any(f["relative_path"] == item["file_path"] for f in files):
+                    is_valid = True
+            else:
+                sym_defs = self.indexer.get_symbol_definitions(repo_id, item["symbol_name"])
+                for sym in sym_defs:
+                    if sym["relative_path"] == item["file_path"]:
+                        if item["start_line"] >= sym["start_line"] and item["end_line"] <= sym["end_line"]:
+                            is_valid = True
+                            break
+            
+            if is_valid:
+                channels = sorted(list(channel_matches[key]))
+                item["score"] = round(rrf_scores[key], 5)
+                item["channels"] = channels
+                item["match_reason"] = f"Matched via {', '.join(channels)} retrieval"
+                item["source_code"] = SecurityScanner.redact_secrets(item["source_code"])
+                results.append(item)
+                valid_count += 1
+                
+            if valid_count >= top_k:
+                break
 
         stats = {
             "lexical_count": len(lexical_candidates),
             "semantic_count": len(semantic_results),
             "structural_count": len(structural_candidates),
+            "candidates_found": len(candidate_items),
+            "validated_symbols": valid_count,
             "is_high_level": is_high_level,
+            "intent_strategy": intent_strategy,
             "readme_found": any("readme" in item["file_path"].lower() for item in results)
         }
 

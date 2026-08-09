@@ -62,6 +62,7 @@ class LLMEngine:
                     temperature=0.1
                 )
                 answer_text = response.choices[0].message.content
+                answer_text = self._scrub_hallucinated_files(answer_text, context_data)
             except Exception as e:
                 answer_text = self._generate_fallback_answer(query, context_data, error_msg=str(e))
         else:
@@ -138,16 +139,25 @@ Provide a structured, technical breakdown:
 
     def _build_grounded_prompt(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False) -> str:
         prompt_lines = [f"INVESTIGATION QUERY: {query}\n", "GROUNDED CODEBASE EVIDENCE:\n"]
+        
+        valid_files = set()
         for idx, chunk in enumerate(context_data.get("chunks", [])):
-            lang = "markdown" if chunk.get('file_path', '').lower().endswith('.md') else "python"
+            file_path = chunk.get('file_path', '')
+            valid_files.add(file_path)
+            lang = "markdown" if file_path.lower().endswith('.md') else "python"
             prompt_lines.append(
                 f"--- EVIDENCE ITEM {idx+1} ---"
-                f"\nFile: {chunk.get('file_path')}"
+                f"\nFile: {file_path}"
                 f"\nLine Range: L{chunk.get('start_line')}-L{chunk.get('end_line')}"
                 f"\nSymbol: {chunk.get('symbol_name', 'N/A')} ({chunk.get('symbol_type', 'code')})"
                 f"\nSource Code:\n```{lang}\n{chunk.get('source_code', '')}\n```\n"
             )
             
+        if valid_files:
+            prompt_lines.append("\nALLOWED REPOSITORY FILES:")
+            for f in sorted(list(valid_files)):
+                prompt_lines.append(f"- {f}")
+
         prompt_lines.append(
             "\nREQUIRED OUTPUT FORMAT:"
             "\n### ANSWER"
@@ -166,6 +176,7 @@ Provide a structured, technical breakdown:
             "\n3. NEVER use hedging words (appears, likely, possibly, seems, typically, might, could, probably)."
             "\n4. " + ("This is a high-level query. Combine README documentation with actual code evidence. Do not just summarize the README. Cross-check README claims against retrieved code where possible." if is_high_level else "This is a specific query. Focus on the exact implementation details.") + 
             "\n5. NEVER produce generic software tutorials."
+            "\n6. NEVER cite or mention any file that is not in the ALLOWED REPOSITORY FILES list above."
         )
         return "\n".join(prompt_lines)
 
@@ -197,6 +208,28 @@ Provide a structured, technical breakdown:
         last_path = citations[-1].get("file_path") if citations else chunks[-1].get("file_path")
         lines.append(f"The flow originates in `{first_path}` and interacts with `{last_path}`.")
         return "\n".join(lines)
+
+    def _scrub_hallucinated_files(self, answer_text: str, context_data: Dict[str, Any]) -> str:
+        """Post-generation check to catch if the LLM hallucinated a file path not in context."""
+        valid_files = set(chunk.get('file_path') for chunk in context_data.get("chunks", []) if chunk.get('file_path'))
+        
+        import re
+        # Find paths that look like `filename.ext` or `path/to/file.ext` inside backticks
+        mentioned_files = set(re.findall(r'`([a-zA-Z0-9_\-/\.]+\.[a-zA-Z0-9]+)`', answer_text))
+        
+        hallucinations = []
+        for file in mentioned_files:
+            if file not in valid_files and '/' in file or file.endswith('.py') or file.endswith('.md'):
+                # We assume it's a hallucinated file if it has a path separator or standard extension
+                if not any(file in v for v in valid_files) and not any(v in file for v in valid_files):
+                    hallucinations.append(file)
+                    
+        if hallucinations:
+            warning = "\n\n> [!WARNING]\n> **Codebase.Intel Validation System:** The LLM cited files that were NOT present in the retrieved evidence: "
+            warning += ", ".join(f"`{h}`" for h in hallucinations)
+            answer_text += warning
+            
+        return answer_text
 
     def _fallback_explanation(self, target_name: str, symbol_type: str, callers: List[str], callees: List[str], code_snippet: str) -> str:
         lines_count = len(code_snippet.split('\n'))

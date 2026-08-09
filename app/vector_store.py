@@ -95,13 +95,20 @@ class VectorStore:
         query_tf = np.zeros(vocab_size, dtype=np.float32)
         token_counts = {}
 
+        from difflib import get_close_matches
         for token in query_tokens:
             if token in self.vocabulary:
                 token_counts[token] = token_counts.get(token, 0) + 1
+            else:
+                # Semantic expansion (e.g. orchestration -> orchestrator)
+                matches = get_close_matches(token, self.vocabulary.keys(), n=2, cutoff=0.6)
+                for match in matches:
+                    token_counts[match] = token_counts.get(match, 0) + 1
 
         for token, count in token_counts.items():
-            term_idx = self.vocabulary[token]
-            query_tf[term_idx] = count / len(query_tokens)
+            if token in self.vocabulary:
+                term_idx = self.vocabulary[token]
+                query_tf[term_idx] = count / len(query_tokens)
 
         query_vector = query_tf * self.idf
         query_norm = np.linalg.norm(query_vector)

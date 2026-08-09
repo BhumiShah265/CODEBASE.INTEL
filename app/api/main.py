@@ -261,11 +261,16 @@ def search_and_qa(req: SearchRequest):
     dep_files = list(set([c.get("file_path") for c in retrieved_items if c.get("file_path")]))
 
     investigation_steps = [
-        {"step": "Search AST Symbols", "desc": f"Indexed {stats['lexical_count']} symbols; identified {len(symbols_found)} relevant targets."},
-        {"step": "Trace Graph Callers & Callees", "desc": f"Found {stats['structural_count']} structural links across {len(dep_files)} modules."},
-        {"step": "README Context", "desc": "Integrated top-level documentation" if stats["readme_found"] else "No README evidence required for specific query."},
-        {"step": "Collect Code Evidence", "desc": f"Retrieved {len(retrieved_items)} grounded code snippets with exact line ranges."}
+        {"step": f"Query Intent: {stats.get('intent_strategy', 'implementation').title()}", "desc": "Optimized backend retrieval paths automatically."},
+        {"step": "Candidate Symbols", "desc": f"Found {stats.get('candidates_found', 0)} initial semantic/lexical candidates."},
+        {"step": "Validated Repository Symbols", "desc": f"Successfully verified {stats.get('validated_symbols', 0)} candidates strictly inside active repository index."},
+        {"step": "Code Evidence", "desc": f"Retrieved {len(retrieved_items)} grounded code snippets with exact line ranges."},
+        {"step": "Graph Relationships", "desc": f"Processed {stats['structural_count']} structural links across {len(dep_files)} modules."}
     ]
+    if retrieved_items:
+        investigation_steps.append({"step": "Grounded Answer", "desc": "Generating final factual response based solely on retrieved evidence."})
+    else:
+        investigation_steps.append({"step": "Insufficient Evidence", "desc": "No valid repository evidence found to ground an answer."})
 
     # ZERO EVIDENCE BEHAVIOR
     if not retrieved_items:
