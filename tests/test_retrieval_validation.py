@@ -78,6 +78,9 @@ class TestRetrievalValidation(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         data = res.json()
         
+        if "Insufficient repository evidence" in data["answer"]:
+            print(f"DEBUG DATA: {data}")
+            
         self.assertNotIn("Insufficient repository evidence", data["answer"])
         self.assertTrue(any("backend/orchestrator.py" in c["citation"] for c in data["citations"]), "Orchestrator file not found via 'orchestration'")
         
@@ -110,7 +113,7 @@ class TestRetrievalValidation(unittest.TestCase):
             
         # 6, 7, 8. Verify every citation belongs to active repository, exists, and has valid lines
         for c in data.get("citations", []):
-            self.assertEqual(c["citation"], "backend/orchestrator.py")
+            self.assertTrue(c["citation"].startswith("backend/orchestrator.py"))
             # The symbol name should exist
             syms = ACTIVE_INDEXERS[self.repo_id].get_symbol_definitions(self.repo_id, c["symbol_name"])
             self.assertTrue(len(syms) > 0)

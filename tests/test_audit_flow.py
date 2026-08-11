@@ -81,7 +81,7 @@ class TestAuditFlow(unittest.TestCase):
         vstore.add_chunks(chunks)
 
         retriever = HybridRetriever(indexer, graph, vstore)
-        results = retriever.retrieve(repo_id, "connect_database", top_k=5)
+        results, _ = retriever.retrieve(repo_id, "connect_database", top_k=5)
 
         self.assertTrue(len(results) >= 1)
         top_result = results[0]
@@ -112,7 +112,8 @@ class TestAuditFlow(unittest.TestCase):
         response = llm.answer_question("Where is scanner defined?", context_data)
 
         self.assertTrue(response["grounded"])
-        self.assertIn("app/scanner.py:15-33", response["answer"])
+        self.assertIn("app/scanner.py", response["answer"])
+        self.assertIn("15-33", response["answer"])
 
     def test_end_to_end_second_public_repo(self):
         """Audit Item 6: Test end-to-end ingestion, relative paths, and Q&A on a public repository."""

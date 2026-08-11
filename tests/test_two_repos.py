@@ -45,7 +45,7 @@ class TestTwoRepositoriesIngestion(unittest.TestCase):
 
         search_res = client.post("/api/search", json={"repo_id": repo_id, "query": "hello"})
         self.assertEqual(search_res.status_code, 200)
-        self.assertIn("Insufficient codebase evidence", search_res.json()["answer"])
+        self.assertIn("Insufficient repository evidence", search_res.json()["answer"])
 
 
 if __name__ == "__main__":
