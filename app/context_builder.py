@@ -40,5 +40,6 @@ class ContextBuilder:
         return {
             "context_text": context_str,
             "citations": citations,
+            "chunks": retrieved_items,
             "char_count": current_chars
         }

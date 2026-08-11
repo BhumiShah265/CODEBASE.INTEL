@@ -37,10 +37,18 @@ class IngestRequest(BaseModel):
     url: str
 
 
+class SearchContext(BaseModel):
+    selected_file: Optional[str] = None
+    selected_symbol: Optional[str] = None
+    current_view: Optional[str] = None
+
+
 class SearchRequest(BaseModel):
     repo_id: str
     query: str
     top_k: Optional[int] = 5
+    active_file: Optional[str] = None
+    context: Optional[SearchContext] = None
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -255,20 +263,68 @@ def search_and_qa(req: SearchRequest):
         raise HTTPException(status_code=404, detail="Repository session not found.")
 
     retriever = HybridRetriever(ACTIVE_INDEXERS[repo_id], ACTIVE_GRAPHS[repo_id], ACTIVE_VECTORS[repo_id])
-    retrieved_items, stats = retriever.retrieve(repo_id, req.query, top_k=req.top_k or 5)
+    retrieved_items, stats = retriever.retrieve(
+        repo_id,
+        req.query,
+        top_k=req.top_k or 5,
+        active_file=req.active_file,
+        context=req.context.dict() if req.context else None
+    )
+
+    # Clarification/unresolved check for change_impact
+    if stats.get("intent_strategy") == "change_impact" and stats.get("unresolved_context"):
+        return {
+            "query": req.query,
+            "answer": "I could not resolve which file or symbol you are referring to. Please select a file in the workstation explorer or specify the exact target name in your question.",
+            "citations": [],
+            "investigation_steps": [
+                {"step": "Query Intent", "desc": "Change Impact"},
+                {"step": "Target File", "desc": "Could not resolve 'this file'", "status": "fail"}
+            ],
+            "retrieved_count": 0,
+            "results": []
+        }
 
     symbols_found = [c.get("symbol_name") for c in retrieved_items if c.get("symbol_name") and c.get("symbol_name") != "module"]
     dep_files = list(set([c.get("file_path") for c in retrieved_items if c.get("file_path")]))
 
-    investigation_steps = [
-        {"step": f"Query Intent: {stats.get('intent_strategy', 'implementation').title()}", "desc": "Optimized backend retrieval paths automatically."},
-        {"step": "Candidate Symbols", "desc": f"Found {stats.get('candidates_found', 0)} initial semantic/lexical candidates."},
-        {"step": "Validated Repository Symbols", "desc": f"Successfully verified {stats.get('validated_symbols', 0)} candidates strictly inside active repository index."},
-        {"step": "Code Evidence", "desc": f"Retrieved {len(retrieved_items)} grounded code snippets with exact line ranges."},
-        {"step": "Graph Relationships", "desc": f"Processed {stats['structural_count']} structural links across {len(dep_files)} modules."}
-    ]
+    intent_strategy_name = stats.get('intent_strategy', 'implementation').replace('_', ' ').title()
+    
+    if stats.get('intent_strategy') in ('project_overview', 'architecture'):
+        investigation_steps = [
+            {"step": "Query Intent", "desc": intent_strategy_name},
+            {"step": "README Context", "desc": "Retrieved README.md" if stats.get("readme_found") else "No README found in repository."},
+            {"step": "Repository Structure", "desc": "Analyzed module relationships and architecture."},
+            {"step": "Code Evidence", "desc": f"Retrieved {len(retrieved_items)} grounded snippets to validate overview."}
+        ]
+    elif stats.get('intent_strategy') == 'change_impact':
+        t_files = stats.get("target_files") or []
+        t_symbols = stats.get("target_symbols") or []
+        target_name = (t_files[0] if t_files else None) or (t_symbols[0] if t_symbols else "")
+        investigation_steps = [
+            {"step": "Query Intent", "desc": "Change Impact"},
+            {"step": "Target File" if t_files else "Target Symbol", "desc": target_name},
+            {"step": "Repository Symbols", "desc": "Indexed"},
+            {"step": "Callers & Callees", "desc": "Analyzed"},
+            {"step": "Dependency Graph", "desc": "Traversed"},
+            {"step": "Code Evidence", "desc": "Retrieved"}
+        ]
+    else:
+        investigation_steps = [
+            {"step": "Query Intent", "desc": intent_strategy_name},
+            {"step": "Candidate Symbols", "desc": f"Found {stats.get('candidates_found', 0)} initial semantic/lexical candidates."},
+            {"step": "Validated Repository Symbols", "desc": f"Successfully verified {stats.get('validated_symbols', 0)} candidates strictly inside active repository index."},
+            {"step": "Code Evidence", "desc": f"Retrieved {len(retrieved_items)} grounded code snippets with exact line ranges."},
+            {"step": "Graph Relationships", "desc": f"Processed {stats['structural_count']} structural links across {len(dep_files)} modules."}
+        ]
+        
     if retrieved_items:
-        investigation_steps.append({"step": "Grounded Answer", "desc": "Generating final factual response based solely on retrieved evidence."})
+        if stats.get('intent_strategy') in ('project_overview', 'architecture'):
+            investigation_steps.append({"step": "Generate Grounded Answer", "desc": "Synthesized from repository evidence"})
+        elif stats.get('intent_strategy') == 'change_impact':
+            investigation_steps.append({"step": "Generate Grounded Answer", "desc": "Synthesized from repository evidence"})
+        else:
+            investigation_steps.append({"step": "Grounded Answer", "desc": "Generating final factual response based solely on retrieved evidence."})
     else:
         investigation_steps.append({"step": "Insufficient Evidence", "desc": "No valid repository evidence found to ground an answer."})
 
@@ -289,9 +345,10 @@ def search_and_qa(req: SearchRequest):
 
     context_builder = ContextBuilder()
     context_data = context_builder.build_context(retrieved_items)
+    context_data["chunks"] = retrieved_items
 
     llm = LLMEngine()
-    result = llm.answer_question(req.query, context_data, is_high_level=stats["is_high_level"])
+    result = llm.answer_question(req.query, context_data, is_high_level=stats["is_high_level"], intent_strategy=stats.get("intent_strategy"))
 
     investigation_steps.append({"step": "Generate Grounded Answer", "desc": "Synthesized human-readable architecture reasoning based entirely on retrieved context."})
 
@@ -710,9 +767,12 @@ HTML_UI_TEMPLATE = """<!DOCTYPE html>
   let activeRepoId = null;
   let activeFilesData = [];
   let currentSelectedFile = null;
+  let currentSelectedSymbol = null;
+  let currentView = 'overview';
   let graphData = { nodes: [], edges: [] };
 
   function switchTab(tabName) {
+    currentView = tabName;
     document.querySelectorAll('.nav-item').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.app-main > div[id^="tab-"]').forEach(d => d.classList.add('hidden'));
     
@@ -994,6 +1054,9 @@ HTML_UI_TEMPLATE = """<!DOCTYPE html>
 
   async function triggerExplainTarget(targetName) {
     if (!activeRepoId) return alert('Ingest a repository first');
+    if (targetName && !targetName.endsWith('.py') && !targetName.endsWith('.md')) {
+      currentSelectedSymbol = targetName;
+    }
     const modal = document.getElementById('explainModal');
     const title = document.getElementById('explainModalTitle');
     const body = document.getElementById('explainModalBody');
@@ -1136,6 +1199,9 @@ HTML_UI_TEMPLATE = """<!DOCTYPE html>
 
     const res = await fetch('/api/impact/' + activeRepoId + '/' + encodeURIComponent(sym));
     const data = await res.json();
+    if (res.ok && data.found) {
+      currentSelectedSymbol = sym;
+    }
     const area = document.getElementById('impactDisplayArea');
 
     if (!data.found) {
@@ -1187,7 +1253,16 @@ HTML_UI_TEMPLATE = """<!DOCTYPE html>
     const res = await fetch('/api/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repo_id: activeRepoId, query: q })
+      body: JSON.stringify({
+        repo_id: activeRepoId,
+        query: q,
+        active_file: currentSelectedFile,
+        context: {
+          selected_file: currentSelectedFile,
+          selected_symbol: currentSelectedSymbol,
+          current_view: currentView
+        }
+      })
     });
     const data = await res.json();
 
@@ -1200,7 +1275,8 @@ HTML_UI_TEMPLATE = """<!DOCTYPE html>
     (data.investigation_steps || []).forEach(st => {
       const chip = document.createElement('div');
       chip.className = 'step-chip';
-      chip.innerHTML = '<span>✓</span> <strong>' + st.step + ':</strong> <span style="color:var(--text-secondary); font-weight:500;">' + st.desc + '</span>';
+      const statusChar = st.status === 'fail' ? '✗' : '✓';
+      chip.innerHTML = '<span>' + statusChar + '</span> <strong>' + st.step + ':</strong> <span style="color:var(--text-secondary); font-weight:500;">' + st.desc + '</span>';
       traceBar.appendChild(chip);
     });
 

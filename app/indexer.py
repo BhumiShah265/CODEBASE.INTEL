@@ -179,15 +179,32 @@ class StructuralIndex:
                     )
 
                 # Deduplicate and insert calls
-                seen_calls = set(file_info.get("calls", []))
-                for call in seen_calls:
-                    cursor.execute(
-                        """
-                        INSERT INTO calls (repo_id, file_id, caller_symbol, callee_symbol)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (repo_id, file_id, "file_scope", call)
-                    )
+                if "detailed_calls" in file_info:
+                    seen_calls = set()
+                    for call in file_info["detailed_calls"]:
+                        caller = call["caller"]
+                        callee = call["callee"]
+                        call_key = (caller, callee)
+                        if call_key in seen_calls:
+                            continue
+                        seen_calls.add(call_key)
+                        cursor.execute(
+                            """
+                            INSERT INTO calls (repo_id, file_id, caller_symbol, callee_symbol)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (repo_id, file_id, caller, callee)
+                        )
+                else:
+                    seen_calls = set(file_info.get("calls", []))
+                    for call in seen_calls:
+                        cursor.execute(
+                            """
+                            INSERT INTO calls (repo_id, file_id, caller_symbol, callee_symbol)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (repo_id, file_id, "file_scope", call)
+                        )
 
             conn.commit()
         finally:

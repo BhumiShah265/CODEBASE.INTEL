@@ -99,11 +99,12 @@ class VectorStore:
         for token in query_tokens:
             if token in self.vocabulary:
                 token_counts[token] = token_counts.get(token, 0) + 1
-            else:
-                # Semantic expansion (e.g. orchestration -> orchestrator)
-                matches = get_close_matches(token, self.vocabulary.keys(), n=2, cutoff=0.6)
-                for match in matches:
-                    token_counts[match] = token_counts.get(match, 0) + 1
+                
+            # Semantic expansion ALWAYS (e.g. orchestration -> orchestrator)
+            matches = get_close_matches(token, self.vocabulary.keys(), n=3, cutoff=0.65)
+            for match in matches:
+                if match != token:
+                    token_counts[match] = token_counts.get(match, 0) + 0.8
 
         for token, count in token_counts.items():
             if token in self.vocabulary:

@@ -169,6 +169,44 @@ def analyze_file(file_path: str | Path, repo_root: Optional[str | Path] = None) 
         classes = extract_classes(tree)
         imports = extract_imports(tree)
         calls = extract_calls(tree)
+
+        # Extract detailed caller-callee relationships
+        class CallVisitor(ast.NodeVisitor):
+            def __init__(self):
+                self.current_function = "file_scope"
+                self.calls_list = []
+
+            def visit_ClassDef(self, node: ast.ClassDef):
+                prev_func = self.current_function
+                self.current_function = f"class:{node.name}"
+                self.generic_visit(node)
+                self.current_function = prev_func
+
+            def visit_FunctionDef(self, node: ast.FunctionDef):
+                prev_func = self.current_function
+                self.current_function = node.name
+                self.generic_visit(node)
+                self.current_function = prev_func
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+                prev_func = self.current_function
+                self.current_function = node.name
+                self.generic_visit(node)
+                self.current_function = prev_func
+
+            def visit_Call(self, node: ast.Call):
+                callee = None
+                if isinstance(node.func, ast.Name):
+                    callee = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    callee = node.func.attr
+                if callee:
+                    self.calls_list.append({"caller": self.current_function, "callee": callee})
+                self.generic_visit(node)
+
+        visitor = CallVisitor()
+        visitor.visit(tree)
+        detailed_calls = visitor.calls_list
     except SyntaxError:
         tree = None
         detailed_symbols = []
@@ -176,6 +214,7 @@ def analyze_file(file_path: str | Path, repo_root: Optional[str | Path] = None) 
         classes = []
         imports = []
         calls = []
+        detailed_calls = []
 
     return {
         "file": rel_path_str,
@@ -185,6 +224,7 @@ def analyze_file(file_path: str | Path, repo_root: Optional[str | Path] = None) 
         "classes": classes,
         "imports": imports,
         "calls": calls,
+        "detailed_calls": detailed_calls,
         "symbols": detailed_symbols,
         "line_count": len(source_lines)
     }

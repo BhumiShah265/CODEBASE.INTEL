@@ -37,9 +37,9 @@ class LLMEngine:
             except ImportError:
                 self.client = None
 
-    def answer_question(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False) -> Dict[str, Any]:
+    def answer_question(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False, intent_strategy: Optional[str] = None) -> Dict[str, Any]:
         """Answers a codebase investigation question using grounded context and structural evidence."""
-        prompt = self._build_grounded_prompt(query, context_data, is_high_level)
+        prompt = self._build_grounded_prompt(query, context_data, is_high_level, intent_strategy)
 
         if self.client and self.api_key:
             try:
@@ -50,10 +50,10 @@ class LLMEngine:
                             "role": "system",
                             "content": (
                                 "You are Codebase Intelligence, an expert principal software architecture investigator. "
-                                "Answer the user query strictly based on the provided repository code snippets and structural AST context. "
+                                "Answer the user query strictly based on the provided repository code snippets, structural AST context, and README/documentation files. "
                                 "Reference specific file paths, symbols, and line numbers. Be precise, technical, and confidently factual based ONLY on retrieved evidence. "
                                 "NEVER invent repository facts. NEVER use speculative language or hedging words (e.g., 'appears', 'likely', 'probably', 'possibly', 'seems', 'may', 'might', 'could', 'typically', 'presumably', 'generally', 'usually'). "
-                                "If evidence directly supports a claim, state it confidently as a fact. "
+                                "If evidence directly supports a claim (e.g., stated in the README or source code), state it confidently as a fact. "
                                 "If evidence is insufficient for a claim, explicitly state 'Not established from the retrieved repository evidence.' Do NOT fill in gaps with generic knowledge."
                             )
                         },
@@ -137,7 +137,7 @@ Provide a structured, technical breakdown:
             "callees": callees
         }
 
-    def _build_grounded_prompt(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False) -> str:
+    def _build_grounded_prompt(self, query: str, context_data: Dict[str, Any], is_high_level: bool = False, intent_strategy: Optional[str] = None) -> str:
         prompt_lines = [f"INVESTIGATION QUERY: {query}\n", "GROUNDED CODEBASE EVIDENCE:\n"]
         
         valid_files = set()
@@ -158,26 +158,74 @@ Provide a structured, technical breakdown:
             for f in sorted(list(valid_files)):
                 prompt_lines.append(f"- {f}")
 
-        prompt_lines.append(
-            "\nREQUIRED OUTPUT FORMAT:"
-            "\n### ANSWER"
-            "\nClear human-readable explanation."
-            "\n\n### HOW IT WORKS"
-            "\nStep-by-step reasoning based on the actual repository."
-            "\n\n### EVIDENCE"
-            "\nList clickable evidence references in format: `filename — lines X-Y`"
-            "\n\n### RELATED SYMBOLS"
-            "\nList related functions or classes found in evidence."
-            "\n\n### DEPENDENCIES / CALL FLOW"
-            "\nList if relevant, otherwise omit."
-            "\nRULES:"
-            "\n1. State claims confidently as facts when supported by retrieved evidence."
-            "\n2. If evidence does NOT support a claim, explicitly say 'Not established from the retrieved repository evidence.' Do NOT fill missing information with assumptions."
-            "\n3. NEVER use hedging words (appears, likely, possibly, seems, typically, might, could, probably)."
-            "\n4. " + ("This is a high-level query. Combine README documentation with actual code evidence. Do not just summarize the README. Cross-check README claims against retrieved code where possible." if is_high_level else "This is a specific query. Focus on the exact implementation details.") + 
-            "\n5. NEVER produce generic software tutorials."
-            "\n6. NEVER cite or mention any file that is not in the ALLOWED REPOSITORY FILES list above."
-        )
+        if intent_strategy == "change_impact":
+            prompt_lines.append(
+                "\nREQUIRED OUTPUT FORMAT FOR CHANGE IMPACT ANALYSIS:"
+                "\n### ANSWER"
+                "\nExplain what changing the target file/symbol could affect based on the actual definitions and their relationships in the repository."
+                "\nDo NOT invent unrelated services, modules, or architecture."
+                "\n\n### DIRECT IMPACT"
+                "\nList functions/classes inside the modified component and what they directly do (e.g. `func()` -> authentication routing)."
+                "\n\n### DEPENDENCIES / CALLERS"
+                "\nList only callers, callees, or dependency relationships actually established by the repository graph (e.g. A calls B, so B affects A)."
+                "\nIf no downstream callers were found, state it explicitly."
+                "\n\n### POTENTIAL IMPACT"
+                "\nExplain which application flows or downstream modules may change if these functions/classes are modified."
+                "\nUse confidence language when appropriate (e.g., 'Directly affects...', 'The graph shows...', 'This may affect...')."
+                "\nDo NOT say 'Changing B will break the payment service' unless the repository actually establishes a payment service."
+                "\n\n### EVIDENCE"
+                "\nList clickable evidence references in format: `filename — lines X-Y`"
+                "\n\nRULES:"
+                "\n1. State claims confidently as facts when supported by retrieved evidence."
+                "\n2. Do NOT say 'Not established from the retrieved repository evidence' if valid source code + graph relationships exist in the context below. You must synthesize the impact from function definitions, callers, callees, imports, graph edges, and source code."
+                "\n3. NEVER cite or mention any file that is not in the ALLOWED REPOSITORY FILES list above."
+            )
+        elif is_high_level:
+            prompt_lines.append(
+                "\nREQUIRED OUTPUT FORMAT FOR PROJECT OVERVIEW:"
+                "\n### ANSWER"
+                "\nA concise, repository-specific description of what the project is."
+                "\n\n### HOW IT WORKS"
+                "\nExplain the actual workflow/architecture using README + source code."
+                "\n\n### KEY FEATURES"
+                "\nOnly features supported by repository evidence."
+                "\n\n### ARCHITECTURE"
+                "\nMention important modules/files and their responsibilities."
+                "\n\n### EVIDENCE"
+                "\nList clickable evidence references in format: `filename — lines X-Y`"
+                "\n\n### RELATED SYMBOLS"
+                "\nList related functions or classes found in evidence."
+                "\n\nRULES:"
+                "\n1. README.md and documentation files are FIRST-CLASS EVIDENCE. If README explains the project's purpose/features/architecture, explicitly use that information."
+                "\n2. Use source code to validate and enrich README claims."
+                "\n3. Distinguish what is confirmed by README vs. confirmed by source code vs. inferred from repository structure."
+                "\n4. NEVER invent functionality, architecture, modules, or features that aren't explicitly mentioned in the retrieved evidence. If the evidence is small, your answer MUST be small."
+                "\n5. DO NOT generate generic fallback statements (e.g. 'This appears to be a web application...', 'It likely includes...'). The answer must be 100% specific to the actual repository chunks provided."
+                "\n6. State claims confidently as facts when supported by retrieved evidence (e.g. 'According to README.md...', 'The source code confirms...')."
+                "\n7. If evidence does NOT support a claim or no evidence is found, explicitly say 'Not established from the available repository evidence.' Do NOT fill missing information with assumptions."
+                "\n8. CRITICAL: NEVER cite, mention, or hallucinate any file, framework, or module that is not explicitly present in the ALLOWED REPOSITORY FILES list and Source Code snippets above."
+            )
+        else:
+            prompt_lines.append(
+                "\nREQUIRED OUTPUT FORMAT:"
+                "\n### ANSWER"
+                "\nClear human-readable explanation."
+                "\n\n### HOW IT WORKS"
+                "\nStep-by-step reasoning based on the actual repository."
+                "\n\n### EVIDENCE"
+                "\nList clickable evidence references in format: `filename — lines X-Y`"
+                "\n\n### RELATED SYMBOLS"
+                "\nList related functions or classes found in evidence."
+                "\n\n### DEPENDENCIES / CALL FLOW"
+                "\nList if relevant, otherwise omit."
+                "\n\nRULES:"
+                "\n1. State claims confidently as facts when supported by retrieved evidence."
+                "\n2. If evidence does NOT support a claim, explicitly say 'Not established from the retrieved repository evidence.' Do NOT fill missing information with assumptions."
+                "\n3. NEVER use hedging words (appears, likely, possibly, seems, typically, might, could, probably)."
+                "\n4. This is a specific query. Focus on the exact implementation details."
+                "\n5. NEVER produce generic software tutorials."
+                "\n6. NEVER cite or mention any file that is not in the ALLOWED REPOSITORY FILES list above."
+            )
         return "\n".join(prompt_lines)
 
     def _generate_fallback_answer(self, query: str, context_data: Dict[str, Any], error_msg: Optional[str] = None) -> str:
