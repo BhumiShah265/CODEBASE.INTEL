@@ -1,5 +1,6 @@
 import ast
 import os
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -11,7 +12,9 @@ def parse_file(file_path: str | Path) -> ast.AST:
         raise FileNotFoundError(f"File not found or invalid: {abs_path}")
     with open(abs_path, "r", encoding="utf-8", errors="replace") as file:
         source_code = file.read()
-    return ast.parse(source_code, filename=str(abs_path))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source_code, filename=str(abs_path))
 
 
 def extract_functions(tree: ast.AST) -> List[str]:
